@@ -89,18 +89,21 @@ The Android sandbox blocks `fork`/`exec`. The Hermes JS engine does not support 
 
 ## The Three-Model Pipeline
 
-Running ~4.1 GB of GGUF models on a mid-range Android device is not a matter of simply loading everything at once. The architecture uses a **time-sequential singleton pattern**: only one large model is resident in memory at any time. Each model is explicitly released before the next one allocates, with a 300 ms OS reclaim pause between them.
+Running ~4.1 GB of GGUF models on a mid-range Android device is not a matter of simply loading everything at once. The architecture uses a **time-sequential singleton pattern** for the two large models: Llama and Gemma are never resident at the same time. The swap exists because loading both would put ~2.5 GB on the heap simultaneously — outside the safe budget for a mid-range device. Llama is explicitly released before Gemma allocates, with a 300 ms OS reclaim pause to let Android actually reclaim the freed pages before the next allocation runs. The embed model (~90 MB) loads lazily on first use and coexists with either large model; at that size it poses no OOM risk and does not warrant the overhead of an additional swap cycle.
 
 ### Model 1 - Llama 3.2-1B-Instruct Q4_K_M (~808 MB)
 
 The NLU gatekeeper. Every non-trivial conversational turn passes through this model first.
 
-- **Intent classification** (multi-label): reporting / social / querying / trend / third-party
+- **Intent classification** (multi-label): reporting / social / querying / trend / third-party. Vague qualitative statements — "slept okay", "feel tired", "rough night", "pretty stressed" — are classified as reports without requiring numbers. 22 few-shot examples, qualitative-report shots placed first (most influential position for 1B models). Users rarely speak in numbers; when vague reports were misread as social chitchat, the turn skipped NER entirely and real evidence never reached the DBN.
+- **Report vs. trend disambiguation**: `hasTrendQuery` is only set when the user is *asking* about change over time. "Has my stress improved?" is a trend query; "not sleeping great lately" is a report only. The word "lately" alone used to trigger a trend lookup on a plain statement — wasted `get_belief_trend` calls and an answer to a question nobody asked.
 - **Undo detection**: triggers targeted SQLite soft-delete, not naive row deletion
 - **Named entity recognition**: three-level schema - L1 instrument column, L2 instrument-level, L3 node-level
-- **Text segmentation**: splits compound messages into discrete health claims
+- **Text segmentation**: pure logical splitter — splits any message into discrete segments by subject or topic. No content filtering in the segmenter itself; filtering is handled upstream by `classifyIntent` before the NER pipeline runs. The old segmenter carried its own EXCLUDE rules (questions, speculation, greetings, third-party claims). Filtering in two places meant the segmenter could still drop a segment that `classifyIntent` had already flagged as a report, so evidence was lost silently. One gate, one source of truth.
 
 Managed via `ensureNlu()`. Explicitly released before Gemma loads.
+
+**KV cache warmup**: `warmupNlu()` runs three 1-token completions at startup — the segmenter prompt, the `classifyIntent` few-shot prompt, and the NER system prompt (L1/L2/L3 reference maps). Without warmup, the first real `classifyIntent` call paid a ~30 s cold-KV prefill penalty on its large few-shot prompt. Warming all three means the user's first message only pays for generation, not prefill. Each warmup step after the first is wrapped in `try/catch` — a warmup failure is non-fatal and never blocks startup.
 
 ~60% of messages are social acknowledgements or undo operations. Routing them through Gemma (1.7 GB resident, 3–5 second cold-start) would be wasteful. Llama handles classification fast and cheaply; Gemma only loads when reasoning is genuinely required.
 
@@ -110,17 +113,19 @@ Semantic memory compression. Produces 768-dimensional embeddings stored via sqli
 
 - **Why this model?** It is the only GGUF embedding model available. sentence-transformers and ONNX both require runtimes absent from Hermes.
 - **Retrieval**: recency-weighted cosine similarity with log-linear hybrid decay
-- **Deduplication on insertion**: near-duplicate memories update the recency weight of the existing record rather than creating a new row
+- **Insertion**: each evicted message is stored as a new row. Deduplication on write would require a cosine similarity scan on every insert — unnecessary overhead at the natural eviction rate. Recency-weighted retrieval ranking achieves the same effect passively: older near-duplicates score lower and are displaced from the result window.
 
-### Model 3 - Gemma 4-E2B-IT Q4_K_M (~3.2 GB)
+### Model 3 - Gemma 4-E2B-IT Q4_K_M (~1.7 GB resident)
 
 The reasoning agent. Handles structured synthesis, the conversational ReAct loop, and the 7-call Doctor Report pipeline.
 
 - Runs at n_ctx 6144
-- Only model in the 1.5–2.5 GB GGUF range with reliable structured output format adherence across 6144-token context
-- Managed via `ensureAgent()`. Transparently reinitialises if Android evicts the context under memory pressure.
+- ~3.2 GB GGUF on disk, ~1.7 GB resident at runtime. The disk figure is what the first-launch download costs; the resident figure is what matters for OOM budgeting.
+- Only model in the 1.5–2.5 GB resident-memory range with reliable structured output format adherence across 6144-token context
+- Managed via `ensureAgent()`. Transparently reinitialises if Android evicts the context under memory pressure. `isAgentPathSet()` exposes whether the GGUF path is registered, separately from `isAgentReady()` (whether the native context is live) — the two can diverge after a hot reload or an OS eviction, and conflating them hides the root cause.
+- **Synthesis generation capped at `n_predict: 256`** (down from 512). The labelled synthesis output (ACK / CAUSE / EFFECT / LINK / SOLUTION / QUESTION) fits comfortably inside 256 tokens; the extra budget was only ever used when the model rambled past its labels, which added latency without adding content. If labels are incomplete, the re-prime loop and canned fallback handle recovery.
 
-**Sequential loading arithmetic**: Llama releases (~808 MB freed) → 300 ms pause → nomic-embed loads (~90 MB) → releases → 300 ms pause → Gemma allocates (~3.2 GB). Peak resident: ~3.2 GB. Total pipeline footprint: ~4.1 GB, fits within the 4–8 GB budget of a mid-range Android device through sequential use rather than concurrent residence.
+**Sequential loading arithmetic**: Llama (~808 MB) runs NER → `releaseNlu()` → 300 ms OS reclaim pause → Gemma loads (~1.7 GB resident). The embed model (~90 MB) loads lazily on first `get_user_memory` call (which fires before `releaseNlu()`) and again during post-generation `storeMemory`; at ~90 MB it coexists safely with either large model. True singleton swap is Llama↔Gemma only. Peak resident: Gemma + embed ≈ ~1.8 GB. Total GGUF footprint on disk: ~4.1 GB, managed through sequential large-model use rather than concurrent residence.
 
 ---
 
@@ -182,6 +187,14 @@ pgmpy cannot run in Hermes. The entire LBP implementation is a full TypeScript p
 
 Before any model loads, the pipeline checks for acknowledgements (static word-set lookup → deterministic response, zero model calls). ~60% of turns never touch an LLM.
 
+After Llama NLU, three further short-circuits return without ever loading Gemma:
+
+| Short-circuit | Condition | Why |
+|---------------|-----------|-----|
+| Pure undo | Undo detected and the correction carries no new health data | The soft-delete is the whole job; a 1.7 GB model swap to say "done" is waste |
+| Social fast path | Glance mode, `isSocial` with no report and no query | Chitchat has no evidence to reason over; DBN inference is skipped too |
+| Pure third-party | Asks about someone else with no own report or query | The DBN models the user only — reasoning about another person would be ungrounded |
+
 ### The Full Pipeline
 
 ```
@@ -193,8 +206,9 @@ Acknowledgement fast path? ──yes──▶ Deterministic response
      ▼
 Llama NLU
   ├─ Undo detection ──yes──▶ SQLite soft-delete + confirm
-  ├─ Intent classification
-  ├─ NER (L1 → L2 → L3)
+  ├─ Intent classification (hasReport gate — decides whether NER runs)
+  ├─ Segmenter (pure logical split by subject/topic — no content filtering)
+  ├─ NER (L1 → L2 → L3, per segment — unmatched segments → ReAct agent)
   └─ Entities written to user_data_sensorless
      │
      ▼
@@ -207,10 +221,26 @@ Llama releases (300 ms pause) → Gemma loads
      ├─ Glance mode (≤400 tokens, ~10 sec total)
      └─ Reflect mode (~30 sec, first token streams in ~1 sec)
            ├─ Phase A: runReactHypothesisLoop()
-           │    get_changed_nodes → get_user_memory → get_belief_trend (per node) → HYPOTHESIS:
-           └─ Phase B: generator()
+           │    get_user_memory → get_belief_trend (batched nodes) → HYPOTHESIS:
+           │    THOUGHT lines from the model's own reasoning fire via onThought → UI
+           └─ Phase B: generator()  (n_predict 256, primed with 'ACK: ')
                 ACK / CAUSE / EFFECT / LINK / SOLUTION / QUESTION labels
+                → StructuredSynthesis + assembled response
 ```
+
+### Live Reasoning Feedback
+
+A Reflect turn takes ~30 seconds. A static spinner for that long reads as a frozen app. Instead, `runReactHypothesisLoop()` now accepts an `onThought` callback and fires it for every `THOUGHT:` line Gemma emits during the ReAct steps. `ChatScreen` renders each thought with the `TypingText` typewriter component at 18 ms/character (single line, tail-ellipsised). The user sees the agent's actual reasoning appear as it happens — not a canned "thinking…" message — which is both honest and reassuring. The cycling fixed loading text is kept only as a fallback before the first thought arrives. `TypingText` now forwards standard `TextProps` (`style`, `numberOfLines`, `ellipsizeMode`) so the same component serves both chat bubbles and the loading row.
+
+### Token Streaming Hook
+
+`startTurn()`, `completeTurn()` and `generator()` accept an optional `OnTokenCallback`. It is wired only on step 0 of the generator — the main synthesis pass where the visible response is produced. Later steps are re-prime control passes; streaming them would show the user half-formed or duplicated labels. Stream order is: `onThought` (ReAct thoughts) → `onToken` (raw synthesis tokens) → `TurnResult.response` (final assembled text, with label prefixes stripped). The UI should replace streamed text with `response` on completion. The plumbing is in place in the agent layer; `ChatScreen` does not consume `onToken` yet.
+
+### Structured Synthesis Output
+
+The labelled output is typed as `StructuredSynthesis` (renamed from `StructuredCoT`), and turn results carry it as `synthesis` instead of `cot`. The rename is deliberate: the labels are Gemma's *synthesis* of evidence the DBN and tools already produced — not a free chain-of-thought. Calling it CoT implied the model was reasoning from scratch, which contradicts the core design principle that the LLM communicates the posterior rather than inventing it.
+
+On the causal path, the response is assembled as ACK → CAUSE → EFFECT → LINK, then optional SOLUTION and QUESTION. ACK is now always included, falling back to a neutral "I hear you." if the model omitted it. Without this, responses opened cold with a causal claim about the user's health — accurate, but abrupt after someone has just shared how they feel.
 
 ### Why Sequential ReAct?
 
@@ -222,7 +252,11 @@ Gemma must read the memory store before committing to which DBN nodes to probe. 
 
 ### Why a Custom MCP Implementation?
 
-The official MCP SDK uses stdio transport via `child_process.spawn`. `child_process` is absent from Hermes, and `spawn` is blocked by the Android sandbox. The custom implementation preserves MCP tool-call semantics - the same structured tool invocation pattern - within the constraints of the Hermes runtime.
+The official MCP SDK uses stdio transport via `child_process.spawn`. `child_process` is absent from Hermes, and `spawn` is blocked by the Android sandbox. The custom implementation is an in-process MCP-style tool dispatcher: the tools run inside the same JS process as the app — no separate server process, no network socket, no stdio pipe, just a function call. It preserves MCP tool-call semantics — the same structured tool name + args → result pattern — without any of the transport infrastructure a real MCP server requires.
+
+### Pipeline Diagnostics
+
+In development builds, `startTurn()` and `completeTurn()` log every stage with a `[pipeline]` prefix and its wall-clock duration: memory fetch, undo detection, intent flags, NER entities and unmatched segments, undo work, follow-up/cascade questions, DBN inference (top 8 nodes by posterior), changed nodes with deltas, the model-swap timing (`releaseNlu` → 300 ms pause → `ensureAgent`), hypothesis, generator output, and total turn time. On-device latency comes from many small stages across two models; without per-stage timings, a slow turn is impossible to attribute. All logging sits behind `__DEV__`, so production builds carry none of it.
 
 ---
 
@@ -279,7 +313,7 @@ The embedding layer compresses conversational history for retrieval by the Gemma
 - **Model**: nomic-embed-text-v1.5 Q4_K_M, 768-dimensional embeddings
 - **Storage**: sqlite-vec in-process SQLite extension (no separate vector database process)
 - **Retrieval**: recency-weighted cosine similarity with log-linear hybrid decay - recent memories rank higher at equal semantic similarity
-- **Deduplication**: cosine similarity above threshold on insertion updates the existing record's recency weight rather than creating a duplicate row. Memory stays compact over months of use.
+- **Compaction**: each evicted message is inserted as a new row. A deduplication pass on write would require a full cosine scan on every eviction — wasteful at the natural message turnover rate. Recency-weighted retrieval scoring handles the problem passively: older near-duplicate summaries score lower and fall outside the result window without any explicit deduplication logic.
 - **Retrieval windows**: 180-day window for Doctor Report; rolling context window for conversational Reflect mode
 
 ---
@@ -329,6 +363,13 @@ PHQ-9 · PSS-10 · PANAS (18 items) · UCLA Loneliness Scale (20 items) · VR-12
 | Official MCP SDK uses `child_process.spawn` (absent from Hermes, blocked by Android sandbox) | Custom MCP implementation preserving tool-call semantics within Hermes constraints |
 | Daily sleep questions abandoned within days | Screen-off window proxy (8 PM–11 AM longest continuous gap), fully automatic, zero user action required |
 | `Variable Elimination` infeasible for 37-node cyclic graph (exponential treewidth scaling) | Loopy Belief Propagation - linear in edges, consistent between offline training and on-device runtime |
+| Metro fast refresh wipes JS module-level vars (`_modelPath`, `_ctx`) while React state (`modelsReady=true`) survives — `ensureAgent()` throws "initAgent() has not been called" on hot reload | `cachedPaths` React state in `AppContext` + `useEffect` that re-calls `setModelPaths(cachedPaths)` on every reload, keeping React state and native module vars in sync |
+| First `classifyIntent` call paid a ~30 s cold-KV prefill on its large few-shot prompt | `warmupNlu()` pre-fills segmenter, `classifyIntent` and NER system prompts at startup with 1-token completions; failures are non-fatal |
+| Segmenter and `classifyIntent` both filtered content, so a segment flagged as a report could still be dropped before NER | Segmenter reduced to a pure logical splitter; `classifyIntent` is the single gate, with qualitative-report few-shots placed first |
+| "lately" in a plain statement triggered trend lookups | `hasTrendQuery` requires an actual ask; explicit "not sleeping great lately" → report-only few-shot |
+| ~30 s Reflect turns looked frozen behind a static spinner | Gemma's own `THOUGHT:` lines streamed to the UI via `onThought` and typed out live |
+| Causal responses opened cold with a claim about the user's health | ACK always prepended, with a neutral fallback when the model omits it |
+| Slow turns could not be attributed to a stage | `__DEV__`-only `[pipeline]` per-stage timing logs, zero production cost |
 
 ---
 
@@ -394,10 +435,21 @@ npx expo run:android
 # Models downloaded once, stored in app's document directory:
 #   Llama 3.2-1B-Instruct Q4_K_M   (~808 MB)
 #   nomic-embed-text-v1.5 Q4_K_M   (~90 MB)
-#   Gemma 4-E2B-IT Q4_K_M          (~3.2 GB)
+#   Gemma 4-E2B-IT Q4_K_M          (~3.2 GB on disk, ~1.7 GB resident)
 ```
 
 **Note**: iOS is not currently supported. The passive sensing layer uses Android-specific APIs (UsageStats, CallLog). iOS support is planned for Phase 2.
+
+---
+
+## Scope of Improvement
+
+Gliimr works end-to-end today, but it is an early system with honest limitations:
+
+- **NER is not always accurate.** Entity extraction runs on a small 1B model on-device. It handles most everyday phrasing, but unusual or ambiguous wording can be missed or mis-mapped. Unmatched segments are passed to the agent rather than silently recorded, but some evidence may still not reach the DBN.
+- **Responses can take a while to appear.** Time-to-first-token is still high, especially in Reflect mode, where the model swap and hypothesis loop run before the reply begins. Live thought lines keep the wait visible, and a token-streaming hook already exists in the agent layer; wiring it into the chat UI is the next step.
+- **The first few days are less personalised.** Early on, the DBN leans on population priors and a short history, so insights are broader than they will become. As the user keeps talking to the app and passive data accumulates, the posterior becomes increasingly specific to them.
+- **No way to move data to a new device.** Data lives only on the phone, so switching devices currently means starting fresh. A planned improvement is a key-based account: data encrypted on-device, restorable on a new phone only with a key the user holds — keeping the zero-knowledge privacy guarantee intact.
 
 ---
 
@@ -413,4 +465,4 @@ The design constraint of zero data egress was not a product decision. It was the
 
 ---
 
-*Gliimr is not a medical device and does not provide medical advice. The Doctor Report is an evidence summary intended to support conversations with a clinician, not replace them.*
+*Gliimr is not a medical device and does not provide medical advice. The Chat and the Doctor's Report is an evidence summary intended to support conversations with a clinician, not replace them.*

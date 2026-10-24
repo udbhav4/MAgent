@@ -5,6 +5,7 @@ import {
   View, Text, TextInput, TouchableOpacity, ScrollView,
   StyleSheet, Dimensions, Modal, Pressable,
   KeyboardAvoidingView, Platform, StatusBar,
+  type TextProps,
 } from 'react-native';
 import Animated, {
   FadeIn, FadeOut, SlideInDown, SlideOutDown,
@@ -58,7 +59,7 @@ interface Message {
 
 // ── Typewriter component ──────────────────────────────────────────────────────
 
-function TypingText({ text, speed = 45 }: { text: string; speed?: number }) {
+function TypingText({ text, speed = 45, ...textProps }: { text: string; speed?: number } & TextProps) {
   const [displayed, setDisplayed] = useState('');
   useEffect(() => {
     setDisplayed('');
@@ -70,7 +71,7 @@ function TypingText({ text, speed = 45 }: { text: string; speed?: number }) {
     }, speed);
     return () => clearInterval(iv);
   }, [text, speed]);
-  return <Text>{displayed}</Text>;
+  return <Text {...textProps}>{displayed}</Text>;
 }
 
 // ── Gradient loading ring (approximation in RN) ───────────────────────────────
@@ -531,7 +532,7 @@ export default function ChatScreen({ profile }: { profile: UserProfile }) {
       setPendingTurnId(null);
       setLoading(true);
       try {
-        const response = await completeTurn(db, turnId, agentMode, answersBuffer.current, (thought) => {
+        const { response } = await completeTurn(db, turnId, agentMode, answersBuffer.current, (thought) => {
           setCurrentThought(thought);
         });
         setMessages(m => [...m, { id: Date.now().toString(), role: 'model', text: response, phase: 'response' }]);
@@ -557,7 +558,7 @@ export default function ChatScreen({ profile }: { profile: UserProfile }) {
     setPendingTurnId(null);
     setLoading(true);
     try {
-      const response = await completeTurn(db, turnId, agentMode, partial, (thought) => {
+      const { response } = await completeTurn(db, turnId, agentMode, partial, (thought) => {
         setCurrentThought(thought);
       });
       setMessages(m => [...m, { id: Date.now().toString(), role: 'model', text: response, phase: 'response' }]);
@@ -633,16 +634,25 @@ export default function ChatScreen({ profile }: { profile: UserProfile }) {
             {loading && (
               <Animated.View entering={FadeIn.duration(200)} exiting={FadeOut.duration(200)} style={styles.loadingRow}>
                 <GradientRing />
-                <Animated.View key={currentThought ?? loadingTextIdx} entering={FadeIn.duration(250)}>
-                  <Text style={styles.loadingText} numberOfLines={1} ellipsizeMode="tail">
-                    {currentThought
-                      ? currentThought
-                      : mode === 'Glance'
-                        ? GLANCE_LOADING[loadingTextIdx]
-                        : 'Analysing and cross-referencing...'
-                    }
-                  </Text>
-                </Animated.View>
+                <View>
+                  {currentThought ? (
+                    <TypingText
+                      text={currentThought}
+                      speed={18}
+                      style={styles.loadingText}
+                      numberOfLines={1}
+                      ellipsizeMode="tail"
+                    />
+                  ) : (
+                    <Animated.View key={loadingTextIdx} entering={FadeIn.duration(250)}>
+                      <Text style={styles.loadingText} numberOfLines={1} ellipsizeMode="tail">
+                        {mode === 'Glance'
+                          ? GLANCE_LOADING[loadingTextIdx]
+                          : 'Analysing and cross-referencing...'}
+                      </Text>
+                    </Animated.View>
+                  )}
+                </View>
               </Animated.View>
             )}
           </>

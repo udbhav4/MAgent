@@ -321,15 +321,42 @@ export async function ensureNlu(): Promise<void> {
  * Pre-process the segmentation prompt so its KV cache is warm before the
  * first real runNer() call. Segmentation always runs first, so warming it
  * (not the NER prompt) is what saves latency on first user message.
+ *
+ * Three warmup calls in sequence:
+ *   1. Segmenter prompt — always runs first in runNer(), must be warm.
+ *   2. classifyIntent prompt — 18 few-shot pairs + node list; without warmup
+ *      the first real classifyIntent call pays a 30s cold-KV prefill penalty.
+ *   3. NER system prompt — L1/L2/L3 reference maps; warming here means the
+ *      first per-segment NER call only does generation, not prefill.
  */
 export async function warmupNlu(): Promise<void> {
   if (!_ctx) return;
+  // 1. Segmenter prompt warmup
   await _ctx.completion({
     prompt:      buildSegmentPrompt(''),
     n_predict:   1,
     temperature: 0.0,
     stop:        ['<|eot_id|>'],
   });
+  // 2. classifyIntent KV cache warmup — warms the large few-shot prompt so the
+  //    first real classifyIntent call skips prefill and only runs generation.
+  try {
+    await classifyIntent('');
+  } catch {
+    // Non-fatal — warmup failure does not break startup
+  }
+  // 3. NER system prompt warmup — warms L1/L2/L3 reference maps embedded in
+  //    every per-segment NER call's system prompt.
+  try {
+    await _ctx.completion({
+      prompt:      buildPrompt('', new Date().toISOString().slice(0, 10)),
+      n_predict:   1,
+      temperature: 0.0,
+      stop:        ['<|eot_id|>', '<|end_of_text|>'],
+    });
+  } catch {
+    // Non-fatal
+  }
 }
 
 export function isNluReady(): boolean { return _ctx !== null; }
@@ -340,25 +367,17 @@ export async function releaseNlu(): Promise<void> {
 
 // ── Segmenter ─────────────────────────────────────────────────────────────────
 
-const SEGMENT_SYSTEM_PROMPT = `You split a user's message into individual health statements to record. Return ONLY a valid JSON array of strings — no prose, no markdown fences.
+const SEGMENT_SYSTEM_PROMPT = `You split a user's message into individual statements by subject or topic. Return ONLY a valid JSON array of strings — no prose, no markdown fences.
 
-INCLUDE — statements where the user reports their own health state, event, behavior, or experience:
-- One segment per separate event, activity, feeling, state, or thing consumed or experienced
-- Carry shared time/context ("today", "last night", "this week") into each split segment that lacks its own time reference
+Rules:
+- One segment per separate event, activity, feeling, state, or thing experienced
+- Carry shared time context ("today", "last night", "this week") into each split segment that lacks its own time reference
 - Preserve the user's exact words — only permitted addition: carrying a shared time word from the message
 - Single activity described together stays one segment ("went to the gym and worked out hard" → one)
 - Linked cause-effect becomes two segments ("tired because of poor sleep" → two)
 - Correction/undo phrases stay intact — do not split from their replacement value
-- Negated health claims stay intact ("I didn't exercise today" → keep as one segment, do not drop)
-
-EXCLUDE — drop the excluded portion; return [] if nothing is left:
-- Questions of any form — direct ("How is my sleep?") or declarative ("I want to know about my stress", "I'm curious about my anxiety", "I wonder if my stress is affecting my sleep", "tell me how I'm doing", "can you check my health")
-- Speculation framing ("maybe my anxiety is better", "I imagine I'm quite stressed", "I wonder if...")
-- Social greetings ("Hey!", "Hi!", "Good morning!") — drop greeting; keep any health content that follows
-- Third-party claims — anything about another person (mom, friend, partner, colleague, they) — drop; keep user's own claims
-- Requests for information about the user's own state ("show me my sleep data", "what does my health look like")
-
-Maximum 10 segments per message.
+- Maximum 10 segments
+- If the message cannot be meaningfully split, return it as a single-element array
 
 Examples:
 User: "Stressed about exams and slept only 5 hours last night"
@@ -391,50 +410,11 @@ User: "Actually I meant 6 hours sleep, I also feel anxious today"
 User: "I didn't exercise today"
 ["I didn't exercise today"]
 
-User: "What time is it?"
-[]
-
-User: "How is my stress today?"
-[]
-
-User: "I want to know about my stress"
-[]
-
-User: "I'm curious about my anxiety levels"
-[]
-
-User: "I wonder if my stress is affecting my sleep"
-[]
-
-User: "Good morning!"
-[]
-
-User: "Hey! I slept really well last night"
-["I slept really well last night"]
-
-User: "I feel exhausted today — how's my sleep looking?"
-["I feel exhausted today"]
-
-User: "I slept only 4 hours and I want to see my sleep trend"
-["I slept only 4 hours"]
-
-User: "I feel anxious and I'm wondering if that's been getting worse"
-["I feel anxious"]
+User: "I slept okay last night"
+["I slept okay last night"]
 
 User: "I feel frustrated and tired today. Did a lot of work with no rest. I am having anxiety right now."
-["I feel frustrated today", "I feel tired today", "Did a lot of work with no rest today", "I am having anxiety right now"]
-
-User: "My mom has been tired and I've been feeling pretty low too"
-["I've been feeling pretty low"]
-
-User: "My friend hasn't been sleeping well lately"
-[]
-
-User: "Hi! I feel great today. How am I doing overall?"
-["I feel great today"]
-
-User: "I feel better. What does this app do?"
-["I feel better"]`;
+["I feel frustrated today", "I feel tired today", "Did a lot of work with no rest today", "I am having anxiety right now"]`;
 
 function buildSegmentPrompt(userText: string): string {
   return (
@@ -877,54 +857,71 @@ SCHEMA:
 {"hasReport":bool,"hasQuery":bool,"hasTrendQuery":bool,"isSocial":bool,"isThirdPartyQuery":bool,"queryNodes":string[]}
 
 RULES:
-1. hasReport=true → message contains user's OWN health data to record
-2. hasQuery=true → user asks about THEIR OWN health/trends — including declarative query forms ("I want to know about my stress", "I'm curious about my sleep", "tell me how I'm doing")
-3. hasTrendQuery=true → user asks about trends, history, or changes over time ("has been", "lately", "recently", "getting better/worse"); only true when hasQuery is also true
-4. isSocial=true → ONLY if zero health content (pure greeting/chitchat). If ANY health content → isSocial=false
-5. isThirdPartyQuery=true → asking about someone else (family/friend) with NO user health claim. If message also contains user's own health data → isThirdPartyQuery=false, hasReport=true
-6. "How are you?" = asking AI → isSocial=true, hasQuery=false
-7. "How am I?" = asking about own health → hasQuery=true, isSocial=false
-8. queryNodes: ONLY populate when user names specific metrics. Vague queries → []. Max 10.
+1. hasReport=true → user reports their OWN health state, feeling, or data. Vague qualitative statements COUNT: "slept okay", "feel tired", "rough night", "pretty stressed", "not sleeping great" are ALL reports. Numbers are NOT required.
+2. hasQuery=true → user ASKS about their OWN health. Includes declarative forms: "I want to know about my stress", "tell me how I'm doing", "show me my sleep".
+3. hasTrendQuery=true → user is ASKING (not just reporting) about trends/history/changes over time. "Has my stress improved?" = hasTrendQuery. "Not sleeping great lately" = hasReport only (NOT hasTrendQuery — no question, no ask). hasTrendQuery requires hasQuery=true.
+4. isSocial=true → ONLY when there is ZERO health content. Pure greeting or chitchat only. Any health word → isSocial=false.
+5. isThirdPartyQuery=true → asking about someone else with NO own health claim. If message also has own health data → isThirdPartyQuery=false, hasReport=true.
+6. "How are you?" = asking the AI → isSocial=true, hasQuery=false.
+7. "How am I?" = asking about own health → hasQuery=true, isSocial=false.
+8. queryNodes: ONLY populate when user names specific metrics explicitly. Vague queries → []. Max 10.
 9. Valid nodes ONLY from: [NODE_LIST]
 
 hasReport+hasQuery CAN both be true. isSocial=true excludes all others.`;
 
 const CLASSIFY_INTENT_SHOTS = [
+  // ── Pure vague qualitative reports (no number, no metric name) ──────────────
+  { role: 'user',      content: 'I slept okay last night.' },
+  { role: 'assistant', content: '{"hasReport":true,"hasQuery":false,"hasTrendQuery":false,"isSocial":false,"isThirdPartyQuery":false,"queryNodes":[]}' },
+  { role: 'user',      content: 'Feeling tired today.' },
+  { role: 'assistant', content: '{"hasReport":true,"hasQuery":false,"hasTrendQuery":false,"isSocial":false,"isThirdPartyQuery":false,"queryNodes":[]}' },
+  { role: 'user',      content: 'Exhausted.' },
+  { role: 'assistant', content: '{"hasReport":true,"hasQuery":false,"hasTrendQuery":false,"isSocial":false,"isThirdPartyQuery":false,"queryNodes":[]}' },
+  { role: 'user',      content: 'Rough night.' },
+  { role: 'assistant', content: '{"hasReport":true,"hasQuery":false,"hasTrendQuery":false,"isSocial":false,"isThirdPartyQuery":false,"queryNodes":[]}' },
+  { role: 'user',      content: 'Pretty stressed lately.' },
+  { role: 'assistant', content: '{"hasReport":true,"hasQuery":false,"hasTrendQuery":false,"isSocial":false,"isThirdPartyQuery":false,"queryNodes":[]}' },
+  // "lately" with NO question = report, NOT hasTrendQuery
+  { role: 'user',      content: 'Not sleeping great lately.' },
+  { role: 'assistant', content: '{"hasReport":true,"hasQuery":false,"hasTrendQuery":false,"isSocial":false,"isThirdPartyQuery":false,"queryNodes":[]}' },
+  { role: 'user',      content: "I've been feeling really anxious lately." },
+  { role: 'assistant', content: '{"hasReport":true,"hasQuery":false,"hasTrendQuery":false,"isSocial":false,"isThirdPartyQuery":false,"queryNodes":[]}' },
+  // ── Reports with numbers ────────────────────────────────────────────────────
   { role: 'user',      content: 'I slept 7 hours last night and feel okay.' },
   { role: 'assistant', content: '{"hasReport":true,"hasQuery":false,"hasTrendQuery":false,"isSocial":false,"isThirdPartyQuery":false,"queryNodes":[]}' },
+  // ── Mixed report + query ────────────────────────────────────────────────────
+  { role: 'user',      content: "Slept well last night — how's my stress?" },
+  { role: 'assistant', content: '{"hasReport":true,"hasQuery":true,"hasTrendQuery":false,"isSocial":false,"isThirdPartyQuery":false,"queryNodes":["stress_ema"]}' },
+  { role: 'user',      content: "I'm exhausted today — how's my sleep looking?" },
+  { role: 'assistant', content: '{"hasReport":true,"hasQuery":true,"hasTrendQuery":false,"isSocial":false,"isThirdPartyQuery":false,"queryNodes":["sleep_quality"]}' },
+  { role: 'user',      content: "That anxiety score was wrong — also how's my anxiety trend?" },
+  { role: 'assistant', content: '{"hasReport":true,"hasQuery":true,"hasTrendQuery":true,"isSocial":false,"isThirdPartyQuery":false,"queryNodes":["stress_ema"]}' },
+  // ── Pure queries (no report) ────────────────────────────────────────────────
   { role: 'user',      content: 'How am I doing?' },
   { role: 'assistant', content: '{"hasReport":false,"hasQuery":true,"hasTrendQuery":false,"isSocial":false,"isThirdPartyQuery":false,"queryNodes":[]}' },
   { role: 'user',      content: "How's my stress and sleep been this week?" },
   { role: 'assistant', content: '{"hasReport":false,"hasQuery":true,"hasTrendQuery":true,"isSocial":false,"isThirdPartyQuery":false,"queryNodes":["stress_ema","sleep_quality"]}' },
-  { role: 'user',      content: "I'm exhausted today — how's my sleep looking?" },
-  { role: 'assistant', content: '{"hasReport":true,"hasQuery":true,"hasTrendQuery":false,"isSocial":false,"isThirdPartyQuery":false,"queryNodes":["sleep_quality"]}' },
+  { role: 'user',      content: "Has my stress been getting better lately?" },
+  { role: 'assistant', content: '{"hasReport":false,"hasQuery":true,"hasTrendQuery":true,"isSocial":false,"isThirdPartyQuery":false,"queryNodes":["stress_ema"]}' },
+  { role: 'user',      content: "I want to know about my stress." },
+  { role: 'assistant', content: '{"hasReport":false,"hasQuery":true,"hasTrendQuery":false,"isSocial":false,"isThirdPartyQuery":false,"queryNodes":["stress_ema"]}' },
+  { role: 'user',      content: "I'm curious about how I've been sleeping lately." },
+  { role: 'assistant', content: '{"hasReport":false,"hasQuery":true,"hasTrendQuery":true,"isSocial":false,"isThirdPartyQuery":false,"queryNodes":["sleep_quality"]}' },
+  // ── Social / pure chitchat ──────────────────────────────────────────────────
   { role: 'user',      content: 'Hey! Good morning!' },
   { role: 'assistant', content: '{"hasReport":false,"hasQuery":false,"hasTrendQuery":false,"isSocial":true,"isThirdPartyQuery":false,"queryNodes":[]}' },
   { role: 'user',      content: 'How are you doing?' },
   { role: 'assistant', content: '{"hasReport":false,"hasQuery":false,"hasTrendQuery":false,"isSocial":true,"isThirdPartyQuery":false,"queryNodes":[]}' },
-  { role: 'user',      content: 'Actually that stress reading was wrong, ignore it.' },
-  { role: 'assistant', content: '{"hasReport":true,"hasQuery":false,"hasTrendQuery":false,"isSocial":false,"isThirdPartyQuery":false,"queryNodes":[]}' },
-  { role: 'user',      content: 'My mom has been really tired lately, what could cause that?' },
-  { role: 'assistant', content: '{"hasReport":false,"hasQuery":false,"hasTrendQuery":false,"isSocial":false,"isThirdPartyQuery":true,"queryNodes":[]}' },
-  { role: 'user',      content: "Hey! How's my stress been lately?" },
-  { role: 'assistant', content: '{"hasReport":false,"hasQuery":true,"hasTrendQuery":true,"isSocial":false,"isThirdPartyQuery":false,"queryNodes":["stress_ema"]}' },
-  { role: 'user',      content: 'What are my stress, sleep, and mood like recently?' },
-  { role: 'assistant', content: '{"hasReport":false,"hasQuery":true,"hasTrendQuery":true,"isSocial":false,"isThirdPartyQuery":false,"queryNodes":["stress_ema","sleep_quality","mood"]}' },
-  { role: 'user',      content: "That anxiety score was wrong — also how's my anxiety trend?" },
-  { role: 'assistant', content: '{"hasReport":true,"hasQuery":true,"hasTrendQuery":true,"isSocial":false,"isThirdPartyQuery":false,"queryNodes":["stress_ema"]}' },
   { role: 'user',      content: 'ok' },
   { role: 'assistant', content: '{"hasReport":false,"hasQuery":false,"hasTrendQuery":false,"isSocial":true,"isThirdPartyQuery":false,"queryNodes":[]}' },
-  { role: 'user',      content: "Has my stress been getting better lately?" },
-  { role: 'assistant', content: '{"hasReport":false,"hasQuery":true,"hasTrendQuery":true,"isSocial":false,"isThirdPartyQuery":false,"queryNodes":["stress_ema"]}' },
-  { role: 'user',      content: "How is my stress today?" },
-  { role: 'assistant', content: '{"hasReport":false,"hasQuery":true,"hasTrendQuery":false,"isSocial":false,"isThirdPartyQuery":false,"queryNodes":["stress_ema"]}' },
-  { role: 'user',      content: "Has my sleep been changing recently?" },
-  { role: 'assistant', content: '{"hasReport":false,"hasQuery":true,"hasTrendQuery":true,"isSocial":false,"isThirdPartyQuery":false,"queryNodes":["sleep_quality"]}' },
-  { role: 'user',      content: "I want to know about my stress" },
-  { role: 'assistant', content: '{"hasReport":false,"hasQuery":true,"hasTrendQuery":false,"isSocial":false,"isThirdPartyQuery":false,"queryNodes":["stress_ema"]}' },
-  { role: 'user',      content: "I'm curious about how I've been sleeping lately" },
-  { role: 'assistant', content: '{"hasReport":false,"hasQuery":true,"hasTrendQuery":true,"isSocial":false,"isThirdPartyQuery":false,"queryNodes":["sleep_quality"]}' },
-  { role: 'user',      content: "My friend has been anxious and I've also been feeling anxious lately" },
+  // ── Correction/undo ─────────────────────────────────────────────────────────
+  { role: 'user',      content: 'Actually that stress reading was wrong, ignore it.' },
+  { role: 'assistant', content: '{"hasReport":true,"hasQuery":false,"hasTrendQuery":false,"isSocial":false,"isThirdPartyQuery":false,"queryNodes":[]}' },
+  // ── Third-party queries ─────────────────────────────────────────────────────
+  { role: 'user',      content: 'My mom has been really tired lately, what could cause that?' },
+  { role: 'assistant', content: '{"hasReport":false,"hasQuery":false,"hasTrendQuery":false,"isSocial":false,"isThirdPartyQuery":true,"queryNodes":[]}' },
+  // own health + third-party mention → own report wins
+  { role: 'user',      content: "My friend has been anxious and I've also been feeling anxious lately." },
   { role: 'assistant', content: '{"hasReport":true,"hasQuery":false,"hasTrendQuery":false,"isSocial":false,"isThirdPartyQuery":false,"queryNodes":[]}' },
 ] as const;
 

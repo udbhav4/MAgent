@@ -72,6 +72,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [sessionId]                   = useState(makeSessionId);
   const [modelsReady,      setModelsReady]      = useState(false);
   const [modelsDownloaded, setModelsDownloaded] = useState(false);
+  const [cachedPaths,      setCachedPaths]      = useState<ModelPaths | null>(null);
   const [appReady,         setAppReady]         = useState(false);
   const [initError,   setInitError]   = useState<string | null>(null);
   const [beliefs,     setBeliefs]     = useState<BeliefResult | null>(null);
@@ -133,6 +134,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             ]);
             if (a.exists && b.exists && c.exists) {
               setModelPaths(paths);
+              setCachedPaths(paths);
               setModelsDownloaded(true);
               setModelsReady(true);
             }
@@ -226,9 +228,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const onModelsReady = async (paths: ModelPaths): Promise<void> => {
     await AsyncStorage.setItem(MODEL_PATHS_KEY, JSON.stringify(paths));
     setModelPaths(paths);
+    setCachedPaths(paths);
     setModelsReady(true);
     setModelsDownloaded(true);
   };
+
+  // Re-register paths after hot reload: JS module vars are wiped but React state survives.
+  useEffect(() => {
+    if (cachedPaths) setModelPaths(cachedPaths);
+  }, [cachedPaths]);
 
   return (
     <AppContext.Provider value={{

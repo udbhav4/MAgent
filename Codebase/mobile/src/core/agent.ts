@@ -40,7 +40,7 @@ export type AgentMode = 'glance' | 'reflect';
  * Present when Gemma emits CAUSE:/EFFECT:/LINK: labels in the same generation as RESPONSE:.
  * Null when any label is missing (additive — does not change existing behaviour).
  */
-export interface StructuredCoT {
+export interface StructuredSynthesis {
   ack:      string;
   cause:    string;
   effect:   string;
@@ -74,7 +74,7 @@ export interface TurnStart {
   questions: DisplayQuestion[];
 }
 
-export type TurnResult = TurnStart | { done: true; response: string; cot: StructuredCoT | null };
+export type TurnResult = TurnStart | { done: true; response: string; synthesis: StructuredSynthesis | null };
 
 // ── Gemma singleton ───────────────────────────────────────────────────────────
 
@@ -113,6 +113,7 @@ export async function releaseAgent(): Promise<void> {
 }
 
 export function isAgentReady(): boolean { return _ctx !== null; }
+export function isAgentPathSet(): boolean { return _modelPath !== null; }
 
 /** Returns true for errors that indicate the native LlamaContext was evicted by the OS. */
 function isNativeContextError(e: unknown): boolean {
@@ -694,6 +695,20 @@ ACK: Always good to hear from you!
 RESPONSE: I'm here and ready to listen — how have you been feeling lately?
 `;
 
+/**
+ * Token-streaming callback type.
+ *
+ * Stream order (reflect / causal path):
+ *   1. onThought — THOUGHT lines and [tool] <name> notifications from runReactHypothesisLoop
+ *   2. onToken   — raw token fragments emitted by the final generator completion
+ *                  (causal path: starts from 'ACK: '; social path: starts from 'ACK: ')
+ *   3. TurnResult.response — complete assembled response returned when generation finishes
+ *
+ * The UI should pipe onToken into a streaming text view and replace it with
+ * TurnResult.response once the promise resolves (so label prefixes are stripped).
+ */
+export type OnTokenCallback = (token: string) => void;
+
 async function generator(
   recentPairs:        RecentPair[],
   memorySummaries:    string[],
@@ -707,11 +722,13 @@ async function generator(
   nerEntityNodes:     Set<string>  = new Set(),
   hypothesis:         string       = '',
   onThought?:         (thought: string) => void,
-): Promise<{ response: string; cot: StructuredCoT | null }> {
+  onToken?:           OnTokenCallback,
+): Promise<{ response: string; synthesis: StructuredSynthesis | null }> {
   await ensureAgent();
 
   // Derive routing flag: causal for any health/query turn; social only for pure social/correction.
   const isCausal = !(intentResult.isSocial && !intentResult.hasQuery && !intentResult.hasReport);
+
 
   const reactFormat   = isCausal ? REACT_FORMAT_CAUSAL : REACT_FORMAT_SOCIAL;
   const systemContent = `${PERSONA}\n\n${RESPONSE_GUIDE}\n\n${reactFormat}`;
@@ -723,46 +740,49 @@ async function generator(
   // Prime with 'ACK: ' to steer synthesis-only model directly into label output.
   let prompt = gemmaPrompt(systemContent, contextBlock) + 'ACK: ';
 
-  let partialCotSteps = 0;
-  // responsePrimed: only used on the social path when all CoT stalled before RESPONSE.
+  let partialSynthesisSteps = 0;
+  // responsePrimed: only used on the social path when all synthesis labels appeared but RESPONSE is missing.
   let responsePrimed  = false;
   const MAX_STEPS     = 3;
 
   const CANNED = "I'm here with you — take your time, and feel free to share more whenever you're ready.";
 
-  let cotAccum: { ack?: string; cause?: string; effect?: string; link?: string; solution?: string; question?: string } = {};
+  let synthAccum: { ack?: string; cause?: string; effect?: string; link?: string; solution?: string; question?: string } = {};
 
-  function parseCotLabels(block: string): void {
+  function parseSynthesisLabels(block: string): void {
     const ack      = block.match(/^ACK:\s*([\s\S]+?)(?=\n(?:CAUSE|EFFECT|LINK|SOLUTION|QUESTION|RESPONSE|THOUGHT|TOOL_CALL|ACK|OBSERVATION):|$)/m)?.[1]?.trim();
     const cause    = block.match(/^CAUSE:\s*([\s\S]+?)(?=\n(?:CAUSE|EFFECT|LINK|SOLUTION|QUESTION|RESPONSE|THOUGHT|TOOL_CALL|ACK|OBSERVATION):|$)/m)?.[1]?.trim();
     const effect   = block.match(/^EFFECT:\s*([\s\S]+?)(?=\n(?:CAUSE|EFFECT|LINK|SOLUTION|QUESTION|RESPONSE|THOUGHT|TOOL_CALL|ACK|OBSERVATION):|$)/m)?.[1]?.trim();
     const link     = block.match(/^LINK:\s*([\s\S]+?)(?=\n(?:CAUSE|EFFECT|LINK|SOLUTION|QUESTION|RESPONSE|THOUGHT|TOOL_CALL|ACK|OBSERVATION):|$)/m)?.[1]?.trim();
     const solution = block.match(/^SOLUTION:\s*([\s\S]+?)(?=\n(?:CAUSE|EFFECT|LINK|SOLUTION|QUESTION|RESPONSE|THOUGHT|TOOL_CALL|ACK|OBSERVATION):|$)/m)?.[1]?.trim();
     const question = block.match(/^QUESTION:\s*([\s\S]+?)(?=\n(?:CAUSE|EFFECT|LINK|SOLUTION|QUESTION|RESPONSE|THOUGHT|TOOL_CALL|ACK|OBSERVATION):|$)/m)?.[1]?.trim();
-    if (ack)      cotAccum.ack      = ack;
-    if (cause)    cotAccum.cause    = cause;
-    if (effect)   cotAccum.effect   = effect;
-    if (link)     cotAccum.link     = link;
-    if (solution) cotAccum.solution = solution;
-    if (question) cotAccum.question = question;
+    if (ack)      synthAccum.ack      = ack;
+    if (cause)    synthAccum.cause    = cause;
+    if (effect)   synthAccum.effect   = effect;
+    if (link)     synthAccum.link     = link;
+    if (solution) synthAccum.solution = solution;
+    if (question) synthAccum.question = question;
   }
 
-  function resolveCot(): StructuredCoT | null {
-    const { ack, cause, effect, link, solution, question } = cotAccum;
+  function resolveSynthesis(): StructuredSynthesis | null {
+    const { ack, cause, effect, link, solution, question } = synthAccum;
     if (ack && cause && effect && link && solution && question) return { ack, cause, effect, link, solution, question };
     return null;
   }
 
-  /** Build response from CAUSE+EFFECT+LINK paragraphs (causal path only). */
-  function buildCausalResponse(): { response: string; cot: StructuredCoT | null } | null {
-    if (cotAccum.cause && cotAccum.effect && cotAccum.link) {
-      const cot = resolveCot();
-      const solutionSuffix = cotAccum.solution ? `\n\n${cotAccum.solution}` : '';
-      const questionSuffix = cotAccum.question ? `\n\n${cotAccum.question}` : '';
-      if (__DEV__) console.log(`[agent] CoT causal — ACK: ${cotAccum.ack}\n  CAUSE: ${cotAccum.cause}\n  EFFECT: ${cotAccum.effect}\n  LINK: ${cotAccum.link}\n  SOLUTION: ${cotAccum.solution}\n  QUESTION: ${cotAccum.question}`);
+  /** Build response from ACK+CAUSE+EFFECT+LINK paragraphs (causal path only).
+   *  ACK is always included — falls back to a neutral acknowledgement if the model
+   *  omitted it, so the response never starts cold with a CAUSE sentence. */
+  function buildCausalResponse(): { response: string; synthesis: StructuredSynthesis | null } | null {
+    if (synthAccum.cause && synthAccum.effect && synthAccum.link) {
+      const synthesis = resolveSynthesis();
+      const ack            = synthAccum.ack ?? "I hear you.";
+      const solutionSuffix = synthAccum.solution ? `\n\n${synthAccum.solution}` : '';
+      const questionSuffix = synthAccum.question ? `\n\n${synthAccum.question}` : '';
+      if (__DEV__) console.log(`[agent] synthesis causal — ACK: ${ack}\n  CAUSE: ${synthAccum.cause}\n  EFFECT: ${synthAccum.effect}\n  LINK: ${synthAccum.link}\n  SOLUTION: ${synthAccum.solution}\n  QUESTION: ${synthAccum.question}`);
       return {
-        response: `${cotAccum.cause}\n\n${cotAccum.effect}\n\n${cotAccum.link}${solutionSuffix}${questionSuffix}`,
-        cot,
+        response: `${ack}\n\n${synthAccum.cause}\n\n${synthAccum.effect}\n\n${synthAccum.link}${solutionSuffix}${questionSuffix}`,
+        synthesis,
       };
     }
     return null;
@@ -770,25 +790,29 @@ async function generator(
 
   for (let step = 0; step < MAX_STEPS; step++) {
     let result: Awaited<ReturnType<LlamaContext['completion']>>;
+    // onToken only wired on the first step (step=0) — that is the main synthesis
+    // generation pass where the visible response is produced (ACK → CAUSE → …).
+    // Subsequent steps (re-primes) are control passes and should not stream to UI.
+    const tokenCb = step === 0 && onToken ? (data: { token: string }) => onToken(data.token) : undefined;
     try {
       result = await _ctx!.completion({
         prompt,
-        n_predict:   512,
+        n_predict:   256,
         temperature: 0.3,
         top_p:       0.9,
         stop:        ['<turn|>', '<|turn>'],
-      });
+      }, tokenCb);
     } catch (e) {
       if (!isNativeContextError(e)) throw e;
       _ctx = null;
       await ensureAgent();
       result = await _ctx!.completion({
         prompt,
-        n_predict:   512,
+        n_predict:   256,
         temperature: 0.3,
         top_p:       0.9,
         stop:        ['<turn|>', '<|turn>'],
-      });
+      }, tokenCb);
     }
 
     const rawText = result.text;
@@ -808,14 +832,14 @@ async function generator(
     // ── Social path: responsePrimed branch (RESPONSE label re-prime) ──────────
     if (responsePrimed) {
       // Only reaches here on the social path.
-      parseCotLabels(textForParsingClean);
+      parseSynthesisLabels(textForParsingClean);
       const responseBody = text.trim();
-      const cot = resolveCot(); // null on social path — correct
-      if (__DEV__) console.log(`[agent] social CoT (primed) — ACK: ${cotAccum.ack}\n  RESPONSE: ${responseBody}`);
-      return { response: responseBody || CANNED, cot };
+      const synthesis = resolveSynthesis(); // null on social path — correct
+      if (__DEV__) console.log(`[agent] synthesis social (primed) — ACK: ${synthAccum.ack}\n  RESPONSE: ${responseBody}`);
+      return { response: responseBody || CANNED, synthesis };
     }
 
-    parseCotLabels(textForParsingClean);
+    parseSynthesisLabels(textForParsingClean);
 
     // ── Causal path: build response from CAUSE+EFFECT+LINK ───────────────────
     if (isCausal) {
@@ -830,22 +854,22 @@ async function generator(
     if (!isCausal) {
       const responseMatch = textForParsingClean.match(/RESPONSE:\s*([\s\S]+?)(?=\nSOLUTION:|\nQUESTION:|$)/);
       if (responseMatch) {
-        const cot = resolveCot(); // null on social path — correct
-        if (__DEV__) console.log(`[agent] social response — ACK: ${cotAccum.ack}\n  RESPONSE: ${responseMatch[1].trim()}`);
+        const synthesis = resolveSynthesis(); // null on social path — correct
+        if (__DEV__) console.log(`[agent] synthesis social — ACK: ${synthAccum.ack}\n  RESPONSE: ${responseMatch[1].trim()}`);
         prompt += text + '<turn|>\n';
-        return { response: responseMatch[1].trim(), cot };
+        return { response: responseMatch[1].trim(), synthesis };
       }
     }
 
-    const hasPartialCot = cotAccum.ack || cotAccum.cause || cotAccum.effect || cotAccum.link || cotAccum.solution || cotAccum.question;
-    if (hasPartialCot) {
-      partialCotSteps++;
-      if (partialCotSteps >= 2) return { response: CANNED, cot: null };
+    const hasPartialSynthesis = synthAccum.ack || synthAccum.cause || synthAccum.effect || synthAccum.link || synthAccum.solution || synthAccum.question;
+    if (hasPartialSynthesis) {
+      partialSynthesisSteps++;
+      if (partialSynthesisSteps >= 2) return { response: CANNED, synthesis: null };
       if (!isCausal) {
         // Social path: if all non-RESPONSE labels somehow appeared, re-prime RESPONSE.
         // In practice the social format only emits ACK, so this is a safety net.
-        const allCotPresent = cotAccum.ack && cotAccum.cause && cotAccum.effect && cotAccum.link && cotAccum.solution && cotAccum.question;
-        if (allCotPresent) {
+        const allLabelsPresent = synthAccum.ack && synthAccum.cause && synthAccum.effect && synthAccum.link && synthAccum.solution && synthAccum.question;
+        if (allLabelsPresent) {
           responsePrimed = true;
           prompt += text + '<turn|>\n' + '<|turn>model\nRESPONSE: ';
         } else {
@@ -859,7 +883,7 @@ async function generator(
     }
 
     prompt += text + '<turn|>\n';
-    return { response: CANNED, cot: null };
+    return { response: CANNED, synthesis: null };
   }
 
   // MAX_STEPS exhausted — best-effort extraction from accumulated labels.
@@ -868,16 +892,16 @@ async function generator(
     const tail = prompt.slice(lastModelStart + '<|turn>model\n'.length)
       .replace(/<turn\|>[\s\S]*/, '')
       .trim();
-    parseCotLabels(tail);
+    parseSynthesisLabels(tail);
     if (isCausal) {
       const causalResult = buildCausalResponse();
       if (causalResult) return causalResult;
     } else {
       const resp = tail.match(/RESPONSE:\s*([\s\S]+)/)?.[1]?.trim();
-      if (resp) return { response: resp, cot: null };
+      if (resp) return { response: resp, synthesis: null };
     }
   }
-  return { response: CANNED, cot: null };
+  return { response: CANNED, synthesis: null };
 }
 
 // ── Undo work (Stage 3b) ──────────────────────────────────────────────────────
@@ -945,6 +969,7 @@ export async function startTurn(
   userMessage: string,
   mode:        AgentMode,
   onThought?:  (thought: string) => void,
+  onToken?:    OnTokenCallback,
 ): Promise<TurnResult> {
   evictStalePendingTurns();
 
@@ -955,14 +980,17 @@ export async function startTurn(
     _lastSessionId = sessionId;
   }
 
+  if (__DEV__) { var _tTotal = Date.now(); console.log('[pipeline] ── startTurn ──────────────────────────'); }
+
   // STAGE 0: isAckOnly — exact match, no model calls
   if (isAckOnly(userMessage)) {
+    if (__DEV__) console.log('[pipeline] ackOnly short-circuit');
     const response = ackResponse();
     const turnId   = newTurnId();
     storeChatMessage(db, sessionId, turnId, 'user',  userMessage);
     storeChatMessage(db, sessionId, turnId, 'model', response);
     await maybeEvictOldest(db, sessionId);
-    return { done: true, response, cot: null };
+    return { done: true, response, synthesis: null };
   }
 
   const turnId = newTurnId();
@@ -973,28 +1001,36 @@ export async function startTurn(
   setRecentTopics(recentPairs.map(p => p.topic).filter(Boolean).join(' '));
 
   const windowDays = mode === 'glance' ? 14 : 90;
+  if (__DEV__) { var _tMemory = Date.now(); console.log('[pipeline] memory fetch → start'); }
   const memRes = await dispatchTool(
     'get_user_memory', { window_days: windowDays }, db, turnId,
   ) as { summaries: string[] };
   const memorySummaries = memRes.summaries ?? [];
+  if (__DEV__) console.log(`[pipeline] memory fetch → ${Date.now() - _tMemory!}ms\n  summaries(${memorySummaries.length}):\n${memorySummaries.map((s, i) => `    ${i + 1}. ${s}`).join('\n') || '    (none)'}`);
 
   const isEarlyInteraction = getReportedTurnCount(db) < 3;
 
   // STAGE 1: detectUndoIntent
+  if (__DEV__) { var _tUndo = Date.now(); console.log('[pipeline] detectUndoIntent → start'); }
   const isUndoTurn = await detectUndoIntent(userMessage);
+  if (__DEV__) console.log(`[pipeline] detectUndoIntent → ${Date.now() - _tUndo!}ms\n  isUndoTurn=${isUndoTurn}`);
 
   // STAGE 2: classifyIntent — always runs
+  if (__DEV__) { var _tIntent = Date.now(); console.log('[pipeline] classifyIntent → start'); }
   const intentResult = await classifyIntent(userMessage);
+  if (__DEV__) console.log(`[pipeline] classifyIntent → ${Date.now() - _tIntent!}ms\n  hasReport=${intentResult.hasReport}  hasQuery=${intentResult.hasQuery}  isSocial=${intentResult.isSocial}  hasTrendQuery=${intentResult.hasTrendQuery}  isThirdParty=${intentResult.isThirdPartyQuery}\n  queryNodes=${JSON.stringify(intentResult.queryNodes)}`);
   const socialFastPath = mode !== 'reflect' && intentResult.isSocial && !intentResult.hasQuery && !intentResult.hasReport;
 
   let trendSummary = '';
   if (intentResult.hasTrendQuery && intentResult.queryNodes.length > 0 && !socialFastPath) {
+    if (__DEV__) { var _tTrend = Date.now(); console.log('[pipeline] get_belief_trend → start'); }
     const trendRes = await dispatchTool(
       'get_belief_trend',
       { node_names: intentResult.queryNodes, window_days: windowDays, session_id: sessionId },
       db, turnId,
     ) as { trends: Record<string, string> };
     trendSummary = Object.values(trendRes.trends).filter(Boolean).join('\n');
+    if (__DEV__) console.log(`[pipeline] get_belief_trend → ${Date.now() - _tTrend!}ms\n  ${trendSummary || '(no trend data)'}`);
   }
 
   // STAGE 3: NER — only if hasReport OR isUndoTurn
@@ -1003,7 +1039,11 @@ export async function startTurn(
   let nerResult: NerResult = emptyNer;
 
   if (intentResult.hasReport || isUndoTurn) {
+    if (__DEV__) { var _tNer = Date.now(); console.log('[pipeline] runNer → start'); }
     nerResult = await runNer(db, userMessage, '', turnId, mode, sessionId);
+    if (__DEV__) console.log(`[pipeline] runNer → ${Date.now() - _tNer!}ms\n  entities(${nerResult.entities.length}): ${nerResult.entities.map(e => `${e.node_name}=${e.node_value ?? e.raw_value ?? '?'}(${Math.round(e.confidence * 100)}%)`).join(', ') || '(none)'}\n  unmatched(${nerResult.unmatched.length}): ${nerResult.unmatched.join(', ') || '(none)'}\n  topics: ${nerResult.topics.join(', ') || '(none)'}`);
+  } else {
+    if (__DEV__) console.log('[pipeline] runNer → skipped (no report, no undo)');
   }
 
   const topic          = nerResult.topics.length > 0
@@ -1017,18 +1057,21 @@ export async function startTurn(
   let isPureUndo = false;
 
   if (isUndoTurn) {
+    if (__DEV__) { var _tUndoWork = Date.now(); console.log('[pipeline] runUndoWork → start'); }
     const undoWork = await runUndoWork(db, sessionId, turnId, nerResult);
     preUndoBeliefs = undoWork.preUndoBeliefs;
     isPureUndo     = undoWork.isPureUndo;
+    if (__DEV__) console.log(`[pipeline] runUndoWork → ${Date.now() - _tUndoWork!}ms  isPureUndo=${isPureUndo}`);
   }
 
   // Pure undo short-circuit — no Gemma needed
   if (isPureUndo) {
+    if (__DEV__) console.log('[pipeline] pureUndo short-circuit');
     const ack = undoAck();
     storeChatMessage(db, sessionId, turnId, 'user',  userMessage, topic);
     storeChatMessage(db, sessionId, turnId, 'model', ack);
     await maybeEvictOldest(db, sessionId);
-    return { done: true, response: ack, cot: null };
+    return { done: true, response: ack, synthesis: null };
   }
 
   // STAGE 5: selectBeliefWindow — computed inside buildContextBlock via params
@@ -1049,61 +1092,84 @@ export async function startTurn(
     ...followUps.map(q => ({ original_col: q.original_col, node_name: q.node_name, question: q.question, kind: 'followup' as const, opts: q.opts, range: q.range })),
     ...cascadeQs.map(q => ({ original_col: q.original_col, node_name: q.node_name, question: q.question, kind: 'cascade' as const, opts: q.opts, range: q.range })),
   ];
+  if (__DEV__) console.log(`[pipeline] questions built → followUps=${followUps.length} cascadeQs=${cascadeQs.length}\n  ${[...followUps, ...cascadeQs].map(q => `[${q.node_name}] ${q.question}`).join('\n  ') || '(none)'}`);
 
   // If no questions, complete inline to avoid an extra UI round-trip
   if (questions.length === 0) {
     // Run inference now that all evidence (NER) is in
     let beliefs: BeliefResult | null = null;
     if (!socialFastPath) {
+      if (__DEV__) { var _tInfer = Date.now(); console.log('[pipeline] run_dbn_inference → start'); }
       const inferRes = await dispatchTool(
         'run_dbn_inference', { turn_id: turnId }, db, turnId,
       ) as { beliefs?: BeliefResult; skipped?: boolean };
       beliefs = (inferRes.beliefs ?? null) as BeliefResult | null;
+      if (__DEV__) console.log(`[pipeline] run_dbn_inference → ${Date.now() - _tInfer!}ms  skipped=${inferRes.skipped ?? false}\n  top nodes: ${beliefs ? Object.entries(beliefs).map(([n, d]) => { const [s, p] = Object.entries(d).sort((a,b) => (b[1] as number)-(a[1] as number))[0]; return `${n}=${s}(${Math.round((p as number)*100)}%)`; }).sort((a,b) => parseInt(b.match(/\((\d+)%\)/)?.[1]??'0') - parseInt(a.match(/\((\d+)%\)/)?.[1]??'0')).slice(0,8).join(', ') : '(none)'}`);
+    } else {
+      if (__DEV__) console.log('[pipeline] run_dbn_inference → skipped (socialFastPath)');
     }
 
     // Short-circuit: social and third-party turns need no model
     const isPureThirdParty = intentResult.isThirdPartyQuery && !intentResult.hasReport && !intentResult.hasQuery;
     if (socialFastPath) {
+      if (__DEV__) console.log('[pipeline] socialFastPath short-circuit');
       const response = socialResponse();
       storeChatMessage(db, sessionId, turnId, 'user',  userMessage, topic);
       storeChatMessage(db, sessionId, turnId, 'model', response);
       await maybeEvictOldest(db, sessionId);
-      return { done: true, response, cot: null };
+      return { done: true, response, synthesis: null };
     }
     if (isPureThirdParty) {
+      if (__DEV__) console.log('[pipeline] pureThirdParty short-circuit');
       const response = thirdPartyResponse(userMessage);
       storeChatMessage(db, sessionId, turnId, 'user',  userMessage, topic);
       storeChatMessage(db, sessionId, turnId, 'model', response);
       await maybeEvictOldest(db, sessionId);
-      return { done: true, response, cot: null };
+      return { done: true, response, synthesis: null };
     }
 
+    if (__DEV__) { var _tChanged = Date.now(); console.log('[pipeline] get_changed_nodes → start'); }
     const changedRes = await dispatchTool(
       'get_changed_nodes', {}, db, turnId,
     ) as { changed_nodes: unknown[] };
+    if (__DEV__) console.log(`[pipeline] get_changed_nodes → ${Date.now() - _tChanged!}ms\n  ${(changedRes.changed_nodes as Array<{node: string; delta: number; label: string}>).map(c => `${c.node} Δ${(c.delta*100).toFixed(1)}% [${c.label}]`).join(', ') || '(none)'}`);
 
     // Release NLU before loading agent to avoid OOM on constrained devices.
     // NLU (800 MB) is no longer needed after NER; agent (1.7 GB) loads next.
     // Brief pause lets Android actually reclaim the freed pages before initLlama runs.
+    if (__DEV__) { var _tSwap = Date.now(); console.log('[pipeline] model swap → releaseNlu start'); }
     await releaseNlu();
+    if (__DEV__) console.log(`[pipeline] model swap → releaseNlu done (${Date.now() - _tSwap!}ms), waiting 300ms`);
     await new Promise(r => setTimeout(r, 300));
+    if (__DEV__) { var _tLoad = Date.now(); console.log('[pipeline] model swap → ensureAgent start'); }
     await ensureAgent();
+    if (__DEV__) console.log(`[pipeline] model swap → ensureAgent done (${Date.now() - _tLoad!}ms)  totalSwap=${Date.now() - _tSwap!}ms`);
 
     // STAGE 7: Gemma
+    if (__DEV__) console.log(`[pipeline] ── Gemma generation start (mode=${mode}) ──`);
     let response: string;
-    let cot: StructuredCoT | null = null;
+    let synthesis: StructuredSynthesis | null = null;
     if (mode === 'glance') {
+      if (__DEV__) { var _tGemma = Date.now(); }
       response = await runGlanceCall(recentPairs, memorySummaries, beliefs, changedRes.changed_nodes, userMessage, isUndoContext, isEarlyInteraction, intentResult, trendSummary, nerEntityNodes);
+      if (__DEV__) console.log(`[pipeline] runGlanceCall → ${Date.now() - _tGemma!}ms\n  response: ${response}`);
     } else {
       const isSocialOnly = intentResult.isSocial && !intentResult.hasQuery && !intentResult.hasReport;
-      const hypothesis = isSocialOnly ? '' : await runReactHypothesisLoop(db, userMessage, changedRes.changed_nodes, nerEntityNodes);
-      ({ response, cot } = await generator(recentPairs, memorySummaries, beliefs, changedRes.changed_nodes, userMessage, isUndoContext, isEarlyInteraction, intentResult, trendSummary, nerEntityNodes, hypothesis, onThought));
+      if (!isSocialOnly) {
+        if (__DEV__) { var _tHypo = Date.now(); console.log('[pipeline] runReactHypothesisLoop → start'); }
+      }
+      const hypothesis = isSocialOnly ? '' : await runReactHypothesisLoop(db, userMessage, changedRes.changed_nodes, nerEntityNodes, onThought);
+      if (__DEV__ && !isSocialOnly) console.log(`[pipeline] runReactHypothesisLoop → ${Date.now() - _tHypo!}ms\n  hypothesis: ${hypothesis || '(none)'}`);
+      if (__DEV__) { var _tGen = Date.now(); console.log('[pipeline] generator → start'); }
+      ({ response, synthesis } = await generator(recentPairs, memorySummaries, beliefs, changedRes.changed_nodes, userMessage, isUndoContext, isEarlyInteraction, intentResult, trendSummary, nerEntityNodes, hypothesis, onThought, onToken));
+      if (__DEV__) console.log(`[pipeline] generator → ${Date.now() - _tGen!}ms\n  response: ${response}`);
     }
 
     storeChatMessage(db, sessionId, turnId, 'user',  userMessage, topic);
     storeChatMessage(db, sessionId, turnId, 'model', response);
     await maybeEvictOldest(db, sessionId);
-    return { done: true, response, cot };
+    if (__DEV__) console.log(`[pipeline] ── DONE  total=${Date.now() - _tTotal!}ms ──`);
+    return { done: true, response, synthesis };
   }
 
   // Release NLU before UI collects answers; agent loads in completeTurn.
@@ -1131,8 +1197,10 @@ export async function completeTurn(
   mode:       AgentMode,
   answers:    QuestionAnswer[],
   onThought?: (thought: string) => void,
-): Promise<{ response: string; cot: StructuredCoT | null }> {
+  onToken?:   OnTokenCallback,
+): Promise<{ response: string; synthesis: StructuredSynthesis | null }> {
   evictStalePendingTurns();
+  if (__DEV__) { var _tCTotal = Date.now(); console.log('[pipeline] ── completeTurn ──────────────────────────'); }
   await ensureAgent();
 
   const pending = _pendingTurns.get(turnId);
@@ -1143,6 +1211,7 @@ export async function completeTurn(
   setDirectEvidenceNodes(nerEntityNodes);
 
   // Write proactive answers
+  if (__DEV__) console.log(`[pipeline] proactive answers(${answers.length}): ${answers.map(a => `${a.node_name}=${a.raw_value ?? a.raw_text}`).join(', ') || '(none)'}`);
   for (const ans of answers) {
     writeProactiveAnswer(db, turnId, ans);
     if (ans.original_col) {
@@ -1151,29 +1220,41 @@ export async function completeTurn(
   }
 
   // Run inference once — all evidence (NER + proactive answers) is now in DB
+  if (__DEV__) { var _tCInfer = Date.now(); console.log('[pipeline] run_dbn_inference → start'); }
   const inferRes = await dispatchTool(
     'run_dbn_inference', { turn_id: turnId }, db, turnId,
   ) as { beliefs?: BeliefResult };
   const beliefs = (inferRes.beliefs ?? null) as BeliefResult | null;
+  if (__DEV__) console.log(`[pipeline] run_dbn_inference → ${Date.now() - _tCInfer!}ms\n  top nodes: ${beliefs ? Object.entries(beliefs).map(([n, d]) => { const [s, p] = Object.entries(d).sort((a,b) => (b[1] as number)-(a[1] as number))[0]; return `${n}=${s}(${Math.round((p as number)*100)}%)`; }).sort((a,b) => parseInt(b.match(/\((\d+)%\)/)?.[1]??'0') - parseInt(a.match(/\((\d+)%\)/)?.[1]??'0')).slice(0,8).join(', ') : '(none)'}`);
 
+  if (__DEV__) { var _tCChanged = Date.now(); console.log('[pipeline] get_changed_nodes → start'); }
   const changedRes = await dispatchTool(
     'get_changed_nodes', {}, db, turnId,
   ) as { changed_nodes: unknown[] };
+  if (__DEV__) console.log(`[pipeline] get_changed_nodes → ${Date.now() - _tCChanged!}ms\n  ${(changedRes.changed_nodes as Array<{node: string; delta: number; label: string}>).map(c => `${c.node} Δ${(c.delta*100).toFixed(1)}% [${c.label}]`).join(', ') || '(none)'}`);
 
+  if (__DEV__) console.log(`[pipeline] ── Gemma generation start (mode=${mode}) ──`);
   let response: string;
-  let cot: StructuredCoT | null = null;
+  let synthesis: StructuredSynthesis | null = null;
   if (mode === 'glance') {
+    if (__DEV__) { var _tCGemma = Date.now(); }
     response = await runGlanceCall(recentPairs, memorySummaries, beliefs, changedRes.changed_nodes, userMessage, isUndoTurn, isEarlyInteraction, intentResult, trendSummary, nerEntityNodes);
+    if (__DEV__) console.log(`[pipeline] runGlanceCall → ${Date.now() - _tCGemma!}ms\n  response: ${response}`);
   } else {
     const isSocialOnly = intentResult.isSocial && !intentResult.hasQuery && !intentResult.hasReport;
-    const hypothesis = isSocialOnly ? '' : await runReactHypothesisLoop(db, userMessage, changedRes.changed_nodes, nerEntityNodes);
-    ({ response, cot } = await generator(recentPairs, memorySummaries, beliefs, changedRes.changed_nodes, userMessage, isUndoTurn, isEarlyInteraction, intentResult, trendSummary, nerEntityNodes, hypothesis, onThought));
+    if (!isSocialOnly) { if (__DEV__) { var _tCHypo = Date.now(); console.log('[pipeline] runReactHypothesisLoop → start'); } }
+    const hypothesis = isSocialOnly ? '' : await runReactHypothesisLoop(db, userMessage, changedRes.changed_nodes, nerEntityNodes, onThought);
+    if (__DEV__ && !isSocialOnly) console.log(`[pipeline] runReactHypothesisLoop → ${Date.now() - _tCHypo!}ms\n  hypothesis: ${hypothesis || '(none)'}`);
+    if (__DEV__) { var _tCGen = Date.now(); console.log('[pipeline] generator → start'); }
+    ({ response, synthesis } = await generator(recentPairs, memorySummaries, beliefs, changedRes.changed_nodes, userMessage, isUndoTurn, isEarlyInteraction, intentResult, trendSummary, nerEntityNodes, hypothesis, onThought, onToken));
+    if (__DEV__) console.log(`[pipeline] generator → ${Date.now() - _tCGen!}ms\n  response: ${response}`);
   }
 
   storeChatMessage(db, sessionId, turnId, 'user',  userMessage, topic);
   storeChatMessage(db, sessionId, turnId, 'model', response);
   await maybeEvictOldest(db, sessionId);
-  return { response, cot };
+  if (__DEV__) console.log(`[pipeline] ── DONE  total=${Date.now() - _tCTotal!}ms ──`);
+  return { response, synthesis };
 }
 
 // ── Journal: NER + inference, no Gemma ───────────────────────────────────────
@@ -1396,6 +1477,7 @@ export async function runReactHypothesisLoop(
   userMessage:    string,
   changedNodes:   unknown[],
   nerEntityNodes: Set<string>,
+  onThought?:     (thought: string) => void,
 ): Promise<string> {
   try {
     await ensureAgent();
@@ -1472,6 +1554,13 @@ Follow the exact sequence above. After OBSERVATION 2, write HYPOTHESIS.`;
       });
       const text = cleanGemmaOutput(result.text);
       if (__DEV__) console.log(`[agent] reflect-hypothesis step=${step}/${MAX_STEPS - 1}`, text);
+
+      // Fire onThought for any THOUGHT line the model emitted this step.
+      if (onThought) {
+        const thoughtLine = text.match(/THOUGHT:\s*(.+)/)?.[1]?.trim();
+        if (thoughtLine) onThought(thoughtLine);
+      }
+
       prompt += text + '<turn|>\n';
 
       const hypMatch = text.match(/HYPOTHESIS:\s*([\s\S]+)/);
@@ -1485,6 +1574,7 @@ Follow the exact sequence above. After OBSERVATION 2, write HYPOTHESIS.`;
       catch { return ''; }
 
       if (__DEV__) console.log(`[agent] hypothesis tool_call: ${call.name}`, call.arguments);
+
       let observation: unknown;
       if (!REFLECT_HYPOTHESIS_TOOLS.has(call.name)) {
         observation = { error: `Tool '${call.name}' not available in reflect hypothesis mode` };
