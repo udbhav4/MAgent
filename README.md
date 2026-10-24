@@ -218,8 +218,8 @@ DBN inference
      ▼
 Llama releases (300 ms pause) → Gemma loads
      │
-     ├─ Glance mode (≤400 tokens, ~10 sec total)
-     └─ Reflect mode (~30 sec, first token streams in ~1 sec)
+     ├─ Glance mode (≤400 tokens)
+     └─ Reflect mode
            ├─ Phase A: runReactHypothesisLoop()
            │    get_user_memory → get_belief_trend (batched nodes) → HYPOTHESIS:
            │    THOUGHT lines from the model's own reasoning fire via onThought → UI
@@ -230,7 +230,7 @@ Llama releases (300 ms pause) → Gemma loads
 
 ### Live Reasoning Feedback
 
-A Reflect turn takes ~30 seconds. A static spinner for that long reads as a frozen app. Instead, `runReactHypothesisLoop()` now accepts an `onThought` callback and fires it for every `THOUGHT:` line Gemma emits during the ReAct steps. `ChatScreen` renders each thought with the `TypingText` typewriter component at 18 ms/character (single line, tail-ellipsised). The user sees the agent's actual reasoning appear as it happens — not a canned "thinking…" message — which is both honest and reassuring. The cycling fixed loading text is kept only as a fallback before the first thought arrives. `TypingText` now forwards standard `TextProps` (`style`, `numberOfLines`, `ellipsizeMode`) so the same component serves both chat bubbles and the loading row.
+A Reflect turn takes a few minutes. A static spinner for that long reads as a frozen app. Instead, `runReactHypothesisLoop()` now accepts an `onThought` callback and fires it for every `THOUGHT:` line Gemma emits during the ReAct steps. `ChatScreen` renders each thought with the `TypingText` typewriter component at 18 ms/character (single line, tail-ellipsised). The user sees the agent's actual reasoning appear as it happens — not a canned "thinking…" message — which is both honest and reassuring. The cycling fixed loading text is kept only as a fallback before the first thought arrives. `TypingText` now forwards standard `TextProps` (`style`, `numberOfLines`, `ellipsizeMode`) so the same component serves both chat bubbles and the loading row.
 
 ### Token Streaming Hook
 
